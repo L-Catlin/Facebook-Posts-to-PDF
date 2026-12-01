@@ -30,7 +30,7 @@ When trying to access Facebook posts while not logged (as all of the actors do) 
 
 <img width="975" height="1235" alt="image" src="https://github.com/user-attachments/assets/68b2257f-7253-4327-bef4-44643ca2e727" />
 
-This popup has two parts. 1, the login form itself and 2, the grayed out background. Both of these must be removed so that we can snip the post in question. The `hpbt/website-screenshot-pdf` actor that are using to take the snips of social media posts and profiles has some built in options for this in its "Clean-up" settings. 
+This popup has two parts. 1, the login form itself and 2, the grayed out background. Both of these must be removed so that we can snip the post in question. The `hpbt/website-screenshot-pdf` actor that we are using to take the snips of social media posts and profiles has some built in options for this in its "Clean-up" settings. 
 
 <img width="819" height="481" alt="image" src="https://github.com/user-attachments/assets/ced3bd00-ce93-47ab-bc77-8551ba6726fb" />
 
@@ -56,6 +56,50 @@ div:has(> div:first-child:empty):has(#login_popup_cta_form) > div:first-child:em
 The same post with the popup removed. 
 <img width="975" height="1194" alt="image" src="https://github.com/user-attachments/assets/f86665f0-a9dc-492a-b8c8-6f8a73176b81" />
 
+A new problem arose which required more custom CSS, however. When attempting to snip Reels specifically, their longer nature required scrolling down on the posts themselves to capture all of the required content, which our screenshot actor struggled to do on its own. The problem was that the container which is accessed by the screenshot actor to snip the content limits the scrolling of the browser in favor of just enabling scrolling within Facebook itself. For a normal user this wouldn't be a problem at all, but for us it meant that we need to re-enable this scrolling within the browser to be able to capture the entirety of Reels (or other posts which required scrolling to see all of the content.) The below CSS makes the necessary changes to the containers while still keeping our removal of the Facebook login popups as well. It should be noted that this is all here purely for documentation sake and that all of these options and code is built-in the custom actor(s) themselves, they will pass the custom CSS and other information over to other actors as needed and no settings outside of those within the 'master actor' of sorts, `hironewf/facebook-posts-to-pdf`, should need to be touched by an end user. 
+
+```CSS
+/* Existing login overlay handling */
+[role="dialog"]:has(input[type="password"]) {
+    display: none !important;
+}
+
+div:has(> div:first-child:empty):has(#login_popup_cta_form) > div:first-child:empty {
+    display: none !important;
+}
+
+:root {
+    --always-light-overlay: transparent !important;
+    --always-dark-overlay: transparent !important;
+}
+
+/* Expand the outer dialog container */
+div:has(> [role="dialog"] video):not(:has(> [role="dialog"] input[type="password"])) {
+    height: auto !important;
+    max-height: none !important;
+    flex-shrink: 0 !important;
+}
+
+/* Remove clipping from the dialog's immediate child */
+[role="dialog"]:has(video):not(:has(input[type="password"])) > div {
+    overflow: visible !important;
+}
+
+/* Expand the inner dialog wrapper */
+[role="dialog"]:has(video):not(:has(input[type="password"])) > div > div > div {
+    height: auto !important;
+    max-height: none !important;
+    flex-shrink: 0 !important;
+}
+
+/* Expand the independently scrollable post container */
+[role="dialog"]:has(video):not(:has(input[type="password"])) > div > div > div > div:nth-child(2) {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+    flex-shrink: 0 !important;
+}
+```
 
 ### Additional Features
 * Timeout handling
