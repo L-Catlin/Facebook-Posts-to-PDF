@@ -52,6 +52,33 @@ div:has(> div:first-child:empty):has(#login_popup_cta_form) > div:first-child:em
 """
 
 
+FULL_POST_CSS = """
+/* Expand the outer dialog container */
+div:has(> [role="dialog"] video):not(:has(> [role="dialog"] input[type="password"])) {
+    height: auto !important;
+    max-height: none !important;
+    flex-shrink: 0 !important;
+}
+/* Remove clipping from the dialog's immediate child */
+[role="dialog"]:has(video):not(:has(input[type="password"])) > div {
+    overflow: visible !important;
+}
+/* Expand the inner dialog wrapper */
+[role="dialog"]:has(video):not(:has(input[type="password"])) > div > div > div {
+    height: auto !important;
+    max-height: none !important;
+    flex-shrink: 0 !important;
+}
+/* Expand the independently scrollable post container */
+[role="dialog"]:has(video):not(:has(input[type="password"])) > div > div > div > div:nth-child(2) {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+    flex-shrink: 0 !important;
+}
+"""
+
+
 # ------------------------------------------------------------
 # SDK / input helpers
 # ------------------------------------------------------------
@@ -132,7 +159,24 @@ def canonical_post_url(url):
 def post_url_from_record(item):
     if not isinstance(item, dict):
         return None
-    return canonical_post_url(item.get("url"))
+    original = item.get("url")
+    if is_reel_record(item):
+        name = str(item.get("pageName") or "")
+        pid = str(item.get("postId") or "")
+        if re.fullmatch(r"[A-Za-z0-9._-]+", name) and re.fullmatch(r"(?:[0-9]+|pfbid[A-Za-z0-9]+)", pid):
+            return canonical_post_url(f"https://www.facebook.com/{name}/posts/{pid}")
+        return None
+    return canonical_post_url(original)
+
+
+def is_reel_record(item):
+    if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+        return False
+    try:
+        parsed = urlparse(item["url"])
+        return valid_facebook_host(parsed.hostname) and bool(re.fullmatch(r"/reels?/[^/]+/?", parsed.path))
+    except ValueError:
+        return False
 
 
 def photo_id(item):
@@ -393,11 +437,22 @@ async def monitored_posts_scraper(scraper_input):
     records = await read_all_items(dataset_id)
     posts = []
     seen = set()
+    log.info("Posts Scraper dataset ID: %s", dataset_id)
+    rejected = []
     for record in records:
         url = post_url_from_record(record)
+        if not url:
+            original = record.get("url") if isinstance(record, dict) else None
+            rejected.append({"url": original, "reason": "Unsupported URL or missing Reel post identifiers"})
+            log.warning("Rejected post record: %s", rejected[-1])
         if url and url not in seen:
             seen.add(url)
-            posts.append({"url": url, "raw": record, "photos": []})
+            reel = is_reel_record(record)
+            posts.append({"url": url, "raw": record, "photos": [], "isReel": reel})
+            if reel:
+                log.info("REEL: %s -> %s", record["url"], url)
+    log.info("Content breakdown: %s regular posts, %s Reels; rejected=%s", sum(not p["isReel"] for p in posts), sum(p["isReel"] for p in posts), len(rejected))
+    await Actor.set_value("REJECTED_POSTS", rejected)
 
     log.info(
         "STEP 1 COMPLETE: status=%s reason=%s records=%s unique posts=%s",
@@ -417,6 +472,7 @@ async def monitored_posts_scraper(scraper_input):
         "finalStatus": final_status,
         "postsScraped": len(records),
         "uniquePostUrls": len(posts),
+        "rejectedPosts": rejected,
     }
 
 
@@ -444,6 +500,11 @@ async def collect_photos(posts, photos_results_limit):
     The Photos Scraper's resultsLimit applies to the entire run.
     """
     log.info("STEP 2: Discovering direct photos (global limit=%s)", photos_results_limit)
+    original_count = len(posts)
+    posts = [post for post in posts if not post.get("isReel")]
+    log.info("Skipping photo discovery for %s standalone Reels", original_count - len(posts))
+    if not posts:
+        return {"runId": None, "status": "NOT_NEEDED", "resultsLimit": photos_results_limit, "rowsReturned": 0, "unmatchedRows": 0, "missingImageUrls": 0, "previewPhotosSkipped": 0, "additionalPhotoPages": 0}
     by_url = {post["url"]: post for post in posts}
     discovered = {post["url"]: [] for post in posts}
     seen = {post["url"]: set() for post in posts}
@@ -586,10 +647,17 @@ def capture_log(summary, manifest):
         groups.setdefault(item["url"], []).append(item)
     included = merger.get("included") or []
     discovery = summary.get("photosScraper") or {}
-    uncertain = discovery.get("status") != "SUCCEEDED" or discovery.get("unmatchedRows", 0) or discovery.get("rowsReturned", 0) >= discovery.get("resultsLimit", float("inf"))
-    lines = ["FACEBOOK REPORT — CAPTURE LOG", "", f"{len(groups)} posts with a total of {len(photos)} failed photos.", f"Other missing report entries: {len(failures)-len(photos)}", "", "Status: " + ("COMPLETED WITH KNOWN OMISSIONS OR DISCOVERY WARNINGS" if failures or uncertain else "COMPLETED — NO KNOWN CAPTURE FAILURES"), "", "Counts cover discovered report entries only; undiscovered photos cannot be counted."]
+    uncertain = discovery.get("status") not in ("SUCCEEDED", "NOT_NEEDED") or discovery.get("unmatchedRows", 0) or discovery.get("rowsReturned", 0) >= discovery.get("resultsLimit", float("inf"))
+    lines = ["FACEBOOK REPORT — CAPTURE LOG", "", f"{len(groups)} posts with a total of {len(photos)} failed photos.", f"Other missing report entries: {len(failures)-len(photos)}", "", "Status: " + ("COMPLETED WITH KNOWN OMISSIONS OR DISCOVERY WARNINGS" if failures or uncertain or summary.get("rejectedPosts") or summary.get("captureWarnings") else "COMPLETED — NO KNOWN CAPTURE FAILURES"), "", "Counts cover discovered report entries only; undiscovered photos cannot be counted."]
     if uncertain:
         lines += ["", f"Discovery warning: status={discovery.get('status')}; rows={discovery.get('rowsReturned')}; limit={discovery.get('resultsLimit')}; unmatched={discovery.get('unmatchedRows')}. Review the source posts manually."]
+    for item in summary.get("captureWarnings", []):
+        lines += ["", f"Capture warning: {item['url']}", f"Reason: {item['reason']}"]
+    for item in summary.get("rejectedPosts", []):
+        lines += ["", f"Rejected post: {item.get('url')}", f"Reason: {item.get('reason')}"]
+    for entry in manifest:
+        if entry.get("originalReelUrl"):
+            lines += ["", f"Reel: {entry['originalReelUrl']}", f"Associated post: {entry['url']}"]
     for url, items in groups.items():
         parent = next((x for x in included if x.get("kind") == "post" and x.get("url") == url), None)
         related = [x["page"] for x in included if x.get("url") == url]
@@ -602,12 +670,14 @@ def capture_log(summary, manifest):
     return "\n".join(lines) + "\n"
 
 
-def build_manifest(posts, profile_url):
+def build_manifest(posts, profile_url, full_page=False):
     """Order: post screenshot, its extra original images, next post, ..."""
     manifest = [{"kind": "profile", "url": profile_url}]
     for number, post in enumerate(posts, start=1):
         manifest.append({
-            "kind": "post", "postNumber": number, "url": post["url"]
+            "kind": "post", "postNumber": number, "url": post["url"],
+            "fullPage": full_page,
+            **({"originalReelUrl": post["raw"]["url"]} if post.get("isReel") else {})
         })
         for photo in post["photos"]:
             manifest.append({
@@ -618,25 +688,35 @@ def build_manifest(posts, profile_url):
     return manifest
 
 
-async def run_screenshots(manifest, width, height, kind="post"):
+async def run_screenshots(manifest, width, height, kind="post", full_page=False, delay=None):
     """Screenshot Actor output order is not trusted; merger matches by URL."""
     urls = list(dict.fromkeys(entry["url"] for entry in manifest if entry["kind"] == kind))
     log.info("STEP 3: Requesting %s screenshots", len(urls))
+    capture_full = kind == "post" and full_page
+    height = max(height, 3000) if capture_full else height
+    delay = delay if delay is not None else (2 if capture_full else 0.2)
+    log.info("Screenshot settings: kind=%s fullPage=%s height=%s delaySecs=%s", kind, capture_full, height, delay)
+    log.info("Post expansion CSS enabled: %s", capture_full)
     screenshot_input = {
-        "customCss": CUSTOM_CSS,
+        "customCss": CUSTOM_CSS + (FULL_POST_CSS if capture_full else ""),
         "devices": ["custom"],
         "format": "png",
-        "fullPage": False,
+        "fullPage": capture_full,
+        "delaySecs": delay,
+        "waitUntil": "load",
+        "maxHeight": 15000,
         "hideChatWidgets": False,
         "hideCookieBanners": False,
         "hideSelectors": [],
         "pdfLandscape": False,
         "pdfPrintBackground": True,
         "proxyConfiguration": {"useApifyProxy": False},
-        "scrollPage": kind != "profile",
+        "scrollPage": capture_full,
         "urls": urls,
         "viewportHeight": height,
         "viewportWidth": width,
+        "colorScheme": "light", "locale": "en-US", "timeoutSecs": 60,
+        "maxConcurrency": 5, "maxRetries": 2,
     }
     run = await call_actor(SCREENSHOT_ACTOR, screenshot_input)
     dataset_id = run_field(run, "default_dataset_id", "defaultDatasetId")
@@ -651,6 +731,61 @@ async def run_screenshots(manifest, width, height, kind="post"):
     )
     log.info("STEP 3 COMPLETE: screenshot rows=%s successes=%s", len(rows), successes)
     return run, dataset_id, rows
+
+
+def screenshot_warning(image, reel=False):
+    # Paired dark sidebars reaching the bottom suggest a clipped video.
+    gray = image.convert("L").resize((100, image.height), Image.Resampling.BOX)
+    rows = gray.tobytes()
+    if reel:
+        tail = [rows[y*100:(y+1)*100] for y in range(max(0,image.height-20),image.height)]
+        if tail and sum(sum(v<32 for v in r[8:24])>=12 and sum(v<32 for v in r[76:92])>=12 for r in tail) >= len(tail)*.8:
+            return "Reel sidebars reach screenshot bottom"
+    if gray.getextrema()[1]-gray.getextrema()[0] < 12:
+        return "Nearly uniform screenshot"
+    return None
+
+
+async def validate_captures(manifest, rows, width, height, full_page):
+    warnings = []
+    pending = [e for e in manifest if e["kind"] == "post"]
+    async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:
+        for attempt in range(3):
+            mapping = {canonical_post_url(r.get("url") or r.get("inputUrl") or ""): r for r in rows if isinstance(r,dict) and str(r.get("status", "success")).lower() in ("success", "succeeded")}
+            retry = []
+            for entry in pending:
+                reason = None
+                try:
+                    row = mapping.get(canonical_post_url(entry["url"])) or {}
+                    url = row.get("fileUrl") or row.get("screenshotUrl")
+                    if not url:
+                        raise ValueError("Screenshot missing")
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    with Image.open(io.BytesIO(response.content)) as im:
+                        im.load()
+                        reason = screenshot_warning(im, bool(entry.get("originalReelUrl")))
+                    # Keep the first usable capture unless a clean retry replaces it.
+                    if not entry.get("captureUrl") or not reason:
+                        entry["captureUrl"] = url
+                    if reason:
+                        raise ValueError(reason)
+                except Exception as exc:
+                    reason = str(exc)
+                    retry.append(entry)
+                    entry["captureWarning"] = reason
+                    log.warning("Capture validation attempt %s: %s: %s", attempt+1, entry["url"], reason)
+                else:
+                    entry.pop("captureWarning", None)
+            pending = retry
+            if not pending or not full_page or attempt == 2:
+                break
+            try:
+                _, _, rows = await run_screenshots(pending, width, max(height,5000), full_page=True, delay=2+attempt)
+            except Exception as exc:
+                log.warning("Retry screenshot run failed: %s", exc)
+                rows = []
+    return [{"url": e["url"], "reason": e["captureWarning"]} for e in pending]
 
 
 async def run_pdf_merger(dataset_id, manifest, page_size, max_image_height, profile_dataset_id):
@@ -704,6 +839,9 @@ async def main():
         viewport_width = int(config.get("viewportWidth", 800))
         viewport_height = int(config.get("viewportHeight", 1280))
         max_image_height = int(config.get("maxImageHeight", 1400))
+        full_page = config.get("captureFullPostPage", False)
+        if not isinstance(full_page, bool):
+            raise ValueError("captureFullPostPage must be boolean")
         page_size = str(config.get("pageSize") or "LETTER").upper()
 
         if results_limit < 1:
@@ -741,7 +879,7 @@ async def main():
 
         photos_info = await collect_photos(posts, photos_results_limit)
         await cache_photos(posts)
-        manifest = build_manifest(posts, profile_url)
+        manifest = build_manifest(posts, profile_url, full_page)
         await Actor.set_value("REPORT_MANIFEST", {
             "profileUrl": profile_url,
             "entries": manifest,
@@ -754,8 +892,10 @@ async def main():
             manifest, viewport_width, viewport_height, kind="profile"
         )
         screenshot_run, screenshot_dataset_id, screenshot_rows = await run_screenshots(
-            manifest, viewport_width, viewport_height
+            manifest, viewport_width, viewport_height, full_page=full_page
         )
+        capture_warnings = await validate_captures(manifest, screenshot_rows, viewport_width, viewport_height, full_page)
+        await Actor.set_value("REPORT_MANIFEST", {"profileUrl": profile_url, "entries": manifest, "posts": len(posts), "photoPages": sum(len(p["photos"]) for p in posts)})
         merger_run, merger_summary = await run_pdf_merger(
             screenshot_dataset_id, manifest, page_size, max_image_height, profile_dataset_id
         )
@@ -768,6 +908,10 @@ async def main():
             "postsScraped": posts_info["postsScraped"],
             "uniquePostUrls": len(posts),
             "scraperRunId": posts_info["runId"],
+            "rejectedPosts": posts_info["rejectedPosts"],
+            "reelsIncludedInManifest": sum(p.get("isReel", False) for p in posts),
+            "captureFullPostPage": full_page,
+            "screenshotDatasetId": screenshot_dataset_id,
             "scraperStopReason": posts_info["stopReason"],
             "scraperFinalStatus": posts_info["finalStatus"],
             "scraperCompletedNormally": posts_info["stopReason"] == "completed_normally",
@@ -784,6 +928,7 @@ async def main():
             "pdfKey": "facebook-posts.pdf",
             "docxKey": "facebook-posts.docx",
             "pdfSummary": merger_summary,
+            "captureWarnings": capture_warnings,
             "generatedAt": datetime.now(timezone.utc).isoformat(),
         }
         summary["additionalPhotosIncluded"] = sum(x.get("kind") == "photo" for x in (merger_summary or {}).get("included", []))
