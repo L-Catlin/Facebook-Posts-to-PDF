@@ -62,6 +62,13 @@
         "A4"
       ],
       "default": "LETTER"
+    },
+    "captureFullPostPage": {
+      "title": "Capture Full Post Page",
+      "type": "boolean",
+      "description": "Enable scrolling and full-page screenshots of posts, including loaded comments and longer content. Long screenshots are split into consecutive report pages. Does not expand every hidden comment. Profile capture is unchanged.",
+      "default": false,
+      "editor": "checkbox"
     }
   },
   "required": [
