@@ -26,7 +26,7 @@ The actor outputs a report in both pdf and docx formats. There is also a "REPORT
 
 ### The Custom CSS
 
-When trying to access Facebook posts while not logged (as all of the actors do) often a popup to log in will show up and block visibility to the profile or post we are trying to access a snip.
+When trying to access Facebook posts while not logged (as all of the actors do) often a popup to log in will show up and block visibility to the profile or post we are trying to access and snip.
 
 <img width="975" height="1235" alt="image" src="https://github.com/user-attachments/assets/68b2257f-7253-4327-bef4-44643ca2e727" />
 
